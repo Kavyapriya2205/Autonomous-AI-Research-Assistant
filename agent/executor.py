@@ -16,6 +16,7 @@ class AgentExecutor:
         )
         self.calculator = SafeCalculator()
         self.history: list[dict[str, Any]] = []
+        self._next_source_id = 1
 
     def execute(self, plan: dict[str, Any]) -> list[dict[str, Any]]:
         for task in plan["tasks"]:
@@ -76,6 +77,15 @@ class AgentExecutor:
             for attempt in range(1, 3):
                 try:
                     response = self.search_tool.search(task_input, max_attempts=1)
+                    for source in response.get("results", []):
+                        if not isinstance(source, dict):
+                            continue
+                        source.setdefault(
+                            "query",
+                            str(response.get("query") or task_input),
+                        )
+                        source["source_id"] = f"S{self._next_source_id}"
+                        self._next_source_id += 1
                     attempts.append(
                         {
                             "attempt": attempt,

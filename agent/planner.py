@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +14,35 @@ from agent.groq_client import (
 LOGGER = logging.getLogger(__name__)
 PLAN_TOOLS = {"web_search", "calculator", "none"}
 PLAN_TASK_FIELDS = {"task_id", "description", "tool", "input"}
+MAX_PLAN_TASKS = 6
+YEAR_RANGE_PATTERN = re.compile(
+    r"\b((?:19|20)\d{2})\s*(?:-|–|—|to|through|and)\s*((?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+YEAR_TOKEN_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
+RECENT_GOAL_PATTERN = re.compile(
+    r"\b(?:recent|latest|current|today|this year)\b",
+    re.IGNORECASE,
+)
+AI_RESEARCH_PATTERN = re.compile(
+    r"\b(?:ai|artificial intelligence|machine learning|deep learning|"
+    r"large language models?|llms?|openai|deepmind|anthropic|meta ai|llama)\b",
+    re.IGNORECASE,
+)
+OFFICIAL_AI_SOURCE_GROUPS = (
+    (("openai.com",), "OpenAI"),
+    (
+        ("deepmind.google", "anthropic.com", "about.fb.com"),
+        "Google DeepMind, Anthropic, and Meta",
+    ),
+)
+INDEPENDENT_AI_REPORTING_SOURCES = (
+    (("reuters.com", "apnews.com"), "Reuters and AP News"),
+    (
+        ("technologyreview.com", "theverge.com"),
+        "MIT Technology Review and The Verge",
+    ),
+)
 
 
 class PlanResponseError(ValueError):
@@ -39,6 +69,8 @@ class GroqPlanner:
 
     def create_plan(self, goal: str) -> dict[str, Any]:
         current_date = datetime.now(timezone.utc).date().isoformat()
+        explicit_date_scope = self._explicit_date_scope(goal)
+        date_scope = explicit_date_scope or current_date[:4]
         prompt = f"""
 You are the planner for an autonomous research assistant.
 Current date: {current_date}.
@@ -77,10 +109,22 @@ Rules:
 - Make "input" a direct query or expression, not a full instruction.
 - For requests about recent, latest, or current developments, use search queries
   anchored to the current date and year above.
+- If the goal specifies a date or year range, that explicit scope takes
+  precedence over the current year and must be used consistently in every
+  search query; do not mix in years outside the requested scope.
 - Include a task to verify each candidate development's publication or
   announcement date from its source. Do not describe older material as recent
   just because it appears in search results.
 - Prefer reliable primary sources when available.
+- For AI research, search independently across official organization domains,
+  including OpenAI, Google DeepMind, Anthropic, and Meta. Search official
+  announcements, research papers, release notes, and model documentation;
+  prefer those source pages over broad news or community discussion pages.
+- Make candidate-discovery searches specific to named developments or research
+  topics when possible; avoid generic AI-news or organization landing pages.
+- Also use at least two searches for independent secondary reporting when
+  researching AI developments. Treat that reporting as context and
+  corroboration, not as an official primary source.
 - Do not include private reasoning or chain-of-thought.
 - Return no Markdown fences or commentary.
 """
@@ -88,7 +132,23 @@ Rules:
             text = self._request_plan(prompt)
             for attempt in range(1, 3):
                 try:
-                    return self._parse_and_validate_plan(text)
+                    plan = self._parse_and_validate_plan(text)
+                    if explicit_date_scope:
+                        plan = self._apply_explicit_date_scope(
+                            plan,
+                            explicit_date_scope,
+                        )
+                    plan = self._add_ai_research_searches(
+                        plan,
+                        goal,
+                        date_scope,
+                    )
+                    if not explicit_date_scope and RECENT_GOAL_PATTERN.search(goal):
+                        plan = self._apply_recent_year_scope(
+                            plan,
+                            current_date[:4],
+                        )
+                    return plan
                 except PlanResponseError as exc:
                     response_size = len(text.encode("utf-8"))
                     LOGGER.warning(
@@ -111,6 +171,115 @@ Rules:
             raise PlannerError(f"Groq planning request failed: {exc}") from exc
 
         raise PlannerError("Groq did not return a valid execution plan.")
+
+    @staticmethod
+    def _explicit_date_scope(goal: str) -> str | None:
+        range_match = YEAR_RANGE_PATTERN.search(goal)
+        if range_match:
+            return f"{range_match.group(1)}-{range_match.group(2)}"
+        year_match = YEAR_TOKEN_PATTERN.search(goal)
+        return year_match.group(0) if year_match else None
+
+    @staticmethod
+    def _apply_explicit_date_scope(
+        plan: dict[str, Any],
+        date_scope: str,
+    ) -> dict[str, Any]:
+        for task in plan["tasks"]:
+            if task["tool"] != "web_search":
+                continue
+            query = YEAR_TOKEN_PATTERN.sub("", task["input"])
+            query = " ".join(query.split())
+            task["input"] = f"{query} {date_scope}".strip()
+        return plan
+
+    @staticmethod
+    def _apply_recent_year_scope(
+        plan: dict[str, Any],
+        current_year: str,
+    ) -> dict[str, Any]:
+        for task in plan["tasks"]:
+            if task["tool"] != "web_search":
+                continue
+            query = YEAR_TOKEN_PATTERN.sub("", task["input"])
+            query = " ".join(query.split())
+            task["input"] = f"{query} {current_year}".strip()
+        return plan
+
+    @staticmethod
+    def _add_ai_research_searches(
+        plan: dict[str, Any],
+        goal: str,
+        current_year: str,
+    ) -> dict[str, Any]:
+        if not AI_RESEARCH_PATTERN.search(goal):
+            return plan
+
+        non_search_tasks = [
+            task for task in plan["tasks"] if task["tool"] != "web_search"
+        ][:2]
+        candidate_searches = [
+            task
+            for task in plan["tasks"]
+            if task["tool"] == "web_search"
+        ][: max(0, MAX_PLAN_TASKS - len(non_search_tasks) - 4)]
+        tasks = list(non_search_tasks)
+        used_ids = {
+            task["task_id"]
+            for task in non_search_tasks + candidate_searches
+        }
+        topic = " ".join(goal.split())[:180]
+
+        for index, (domains, name) in enumerate(OFFICIAL_AI_SOURCE_GROUPS, start=1):
+            key = "openai" if index == 1 else "other_official"
+            task_id = f"official_{key}"
+            suffix = 2
+            while task_id in used_ids:
+                task_id = f"official_{key}_{suffix}"
+                suffix += 1
+            used_ids.add(task_id)
+            tasks.append(
+                {
+                    "task_id": task_id,
+                    "description": (
+                        f"Search specific official {name} announcements and "
+                        "research publications"
+                    ),
+                    "tool": "web_search",
+                    "input": (
+                        f"{' '.join(f'site:{domain}' for domain in domains)} "
+                        f"{topic} AI {current_year} official announcement "
+                        "research paper release notes model card"
+                    ),
+                }
+            )
+        for index, (domains, outlet_names) in enumerate(
+            INDEPENDENT_AI_REPORTING_SOURCES,
+            start=1,
+        ):
+            task_id = f"independent_reporting_{index}"
+            suffix = 2
+            while task_id in used_ids:
+                task_id = f"independent_reporting_{index}_{suffix}"
+                suffix += 1
+            used_ids.add(task_id)
+            site_filters = " ".join(f"site:{domain}" for domain in domains)
+            tasks.append(
+                {
+                    "task_id": task_id,
+                    "description": (
+                        f"Search independent reporting from {outlet_names} "
+                        "for context on recent AI developments"
+                    ),
+                    "tool": "web_search",
+                    "input": (
+                        f"{site_filters} {topic} AI {current_year} independent "
+                        "reporting impact analysis new model launch research result"
+                    ),
+                }
+            )
+        tasks.extend(candidate_searches)
+        return {"tasks": tasks}
 
     def _request_plan(self, prompt: str) -> str:
         return self.llm.generate_text(
@@ -139,7 +308,8 @@ strings. The tool must be exactly web_search, calculator, or none. Keep the
 plan dynamic for the goal; do not copy the invalid response unchanged.
 For recent or current developments, anchor searches to the current date/year,
 verify publication or announcement dates from sources, and do not call older
-material recent."""
+material recent. If the goal specifies a date/year range, use it consistently
+in all searches instead of mixing in the current year."""
 
     @staticmethod
     def _parse_and_validate_plan(text: str) -> dict[str, Any]:

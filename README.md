@@ -11,15 +11,20 @@ Users often need a goal to be broken into researched sub-tasks. This project dem
 - Dynamic Groq-generated task plans
 - Visible planning trace and step-by-step execution
 - Tavily live web search
-- Recent-development searches use the current date and request publication-date verification
-- Search results are relevance-ranked, deduplicated, and clipped before report generation
-- Report findings cite source IDs tied to Tavily results; the generated source list preserves titles, publishers/sites, Tavily-reported dates, and actual URLs
+- AI research preserves planner-generated candidate searches and adds searches for current-year official pages across OpenAI, Google DeepMind, Anthropic, and Meta, plus two independent-reporting searches
+- Tavily requests retrieved page text when available; search excerpts remain labeled as excerpts when page retrieval is unavailable
+- Each search result retains its title, URL, publisher/domain, query, execution source ID, retrieved text, and an exact evidence quote when one can be extracted; quotes are unavailable for search-excerpt-only results
+- Search results are relevance-ranked, clearly stale year-scoped results and broad landing pages are filtered, and remaining results are deduplicated by canonical URL; duplicate results retain their source IDs and queries
+- Report findings cite source IDs tied to Tavily results, and each verified finding requires a primary-source fact with an exact quote from retrieved page text
+- Relevant independent coverage may be included in a separately labeled context bullet with its own quote; it never substitutes for primary evidence or increases the verified count
 - Reports separate source-backed facts from importance assessments and mark missing or unverified dates and unsupported claims as unverified
-- Reports distinguish announcement dates, model-card publication dates, and source publication dates; the latter remains labeled as Tavily metadata
+- Reports distinguish announcement, paper, release-note, and model-card dates; dates are only presented as verified when supported by the cited source text, while Tavily date metadata remains explicitly unverified
 - Tracking variants and duplicate article URLs are deduplicated so one article is not counted as independent evidence twice
-- Each reported development must cite a recognized primary-source domain; when none are returned, the report says it could not verify developments instead of inventing claims
+- Official announcements, research papers, release notes, documentation, recognized independent reporting, community discussion, and unclassified secondary sources are distinguished; only primary-source evidence can verify findings
+- Reports state the exact number of verified developments and disclose when fewer than three could be verified rather than filling missing entries
+- If Groq report generation fails, the fallback labels zero findings as verified and includes retrieved search evidence for review
 - AI selections are explicitly scoped to the retrieved evidence and are not presented as definitive global top-three rankings
-- Report prompts and completion output are bounded; token/payload-limit errors trigger one smaller retry
+- Groq prompt input is conservatively estimated and bounded by `GROQ_MAX_INPUT_TOKENS` (default 12,000); oversized corrections use a compact prompt
 - Logs identify whether the final report came from Groq or the factual fallback
 - Safe AST calculator
 - Controlled retry and deliberate failure simulation
@@ -75,9 +80,12 @@ Get a Groq API key from the [Groq Console](https://console.groq.com/keys) and a 
 GROQ_API_KEY=your_groq_api_key_here
 TAVILY_API_KEY=your_tavily_api_key_here
 GROQ_MODEL=openai/gpt-oss-120b
+GROQ_MAX_INPUT_TOKENS=12000
 ```
 
 The `.env` file is ignored by Git. Never commit real keys.
+The default input budget is well below the 131,072-token context window for
+`openai/gpt-oss-120b`; lower it when using a model with a smaller context.
 
 ## Run the application
 

@@ -24,20 +24,20 @@ flowchart LR
 ## Components
 
 - `main.py` handles CLI input, configuration checks, workflow order, and report saving.
-- `agent/planner.py` asks Groq for a dynamic JSON plan and validates the returned tasks.
+- `agent/planner.py` asks Groq for a dynamic JSON plan, validates the returned tasks, and adds official-domain searches for AI research.
 - `agent/groq_client.py` calls the Groq Chat Completions API and handles transient errors.
-- `agent/tools.py` contains the Tavily client and safe AST calculator.
+- `agent/tools.py` contains the Tavily client, retrieves page text when available, and provides the safe AST calculator.
 - `agent/executor.py` executes each planned task and records tool attempts and results.
 - `agent/report_generator.py` removes duplicate/low-value evidence, bounds the prompt, retries once with less evidence after a token/payload-limit error, then saves Markdown.
 
 ## Workflow
 
 1. The user enters a goal.
-2. Groq decomposes the goal into ordered tasks using the current date; recent claims require source-date verification.
+2. Groq decomposes the goal into ordered tasks using the current date. AI research also searches official OpenAI, Google DeepMind, Anthropic, and Meta domains independently.
 3. The CLI prints the complete plan.
 4. The executor checks each task's tool name.
 5. Web or calculation results are validated and added to execution history.
-6. Groq uses compact tool evidence to generate a report. A token/payload-limit failure triggers one smaller-context retry; otherwise the CLI saves a clearly labeled factual fallback.
+6. Groq uses retrieved page text when available, along with clearly labeled search excerpts, to generate a report. Findings require recognized primary-source citations, exact verified-count reporting, and fields for source type, title, summary, quoted evidence, source URL, date status, importance, and potential future impact. A token/payload-limit failure triggers one smaller-context retry; if report generation fails, the CLI saves a fallback with zero findings marked verified and includes the search evidence for review.
 
 ## Tool orchestration
 

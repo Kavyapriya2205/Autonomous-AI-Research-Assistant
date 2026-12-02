@@ -10,6 +10,18 @@ LOGGER = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 RETRY_DELAYS_SECONDS = (1, 2)
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+DEFAULT_MAX_INPUT_TOKENS = 12000
+PROMPT_TOKEN_ESTIMATE_BYTES_PER_TOKEN = 2
+PROMPT_TOKEN_ESTIMATE_OVERHEAD = 16
+
+
+def estimate_prompt_tokens(prompt: str) -> int:
+    """Estimate input tokens conservatively from UTF-8 bytes."""
+    prompt_bytes = len(prompt.encode("utf-8"))
+    estimated_text_tokens = (
+        prompt_bytes + PROMPT_TOKEN_ESTIMATE_BYTES_PER_TOKEN - 1
+    ) // PROMPT_TOKEN_ESTIMATE_BYTES_PER_TOKEN
+    return estimated_text_tokens + PROMPT_TOKEN_ESTIMATE_OVERHEAD
 
 
 class GroqConfigurationError(RuntimeError):
@@ -34,6 +46,7 @@ class GroqLLM:
         api_key: str | None = None,
         model: str | None = None,
         client: Any | None = None,
+        max_input_tokens: int | None = None,
     ):
         self.api_key = api_key or os.getenv("GROQ_API_KEY")
         self.model = model or os.getenv("GROQ_MODEL")
@@ -45,6 +58,26 @@ class GroqLLM:
             raise GroqConfigurationError(
                 "Missing GROQ_MODEL. Set the model in your .env file."
             )
+        if max_input_tokens is None:
+            configured_budget = os.getenv(
+                "GROQ_MAX_INPUT_TOKENS",
+                str(DEFAULT_MAX_INPUT_TOKENS),
+            )
+            try:
+                max_input_tokens = int(configured_budget)
+            except ValueError as exc:
+                raise GroqConfigurationError(
+                    "GROQ_MAX_INPUT_TOKENS must be a positive integer."
+                ) from exc
+        if (
+            isinstance(max_input_tokens, bool)
+            or not isinstance(max_input_tokens, int)
+            or max_input_tokens <= 0
+        ):
+            raise GroqConfigurationError(
+                "GROQ_MAX_INPUT_TOKENS must be a positive integer."
+            )
+        self.max_input_tokens = max_input_tokens
         self.client = client or Groq(api_key=self.api_key, max_retries=0)
 
     def generate_text(
@@ -52,13 +85,24 @@ class GroqLLM:
         prompt: str,
         max_completion_tokens: int = 1000,
     ) -> str:
+        estimated_prompt_tokens = estimate_prompt_tokens(prompt)
         LOGGER.info(
             "Groq chat request config: model=%s max_completion_tokens=%s "
-            "reasoning_effort=low include_reasoning=false prompt_chars=%s",
+            "reasoning_effort=low include_reasoning=false prompt_chars=%s "
+            "estimated_input_tokens=%s max_input_tokens=%s",
             self.model,
             max_completion_tokens,
             len(prompt),
+            estimated_prompt_tokens,
+            self.max_input_tokens,
         )
+        if estimated_prompt_tokens > self.max_input_tokens:
+            raise GroqRequestError(
+                "Estimated Groq prompt input of "
+                f"{estimated_prompt_tokens} tokens exceeds the configured "
+                f"budget of {self.max_input_tokens}.",
+                status_code=413,
+            )
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 request: dict[str, Any] = {
